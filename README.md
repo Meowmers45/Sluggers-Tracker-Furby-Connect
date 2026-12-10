@@ -193,6 +193,10 @@ In my experience developing the stat tracker, this has worked without fail. You 
 - [Bluefluff](https://github.com/Jeija/bluefluff) by Jeija and the Furby reverse-engineering community (MIT), source of the action list and protocol documentation.
 - [Furble](https://github.com/pdjstone/furby-web-bluetooth) by pdjstone, whose DLC slot queries informed the `0x72`/`0x73` parsing.
 
+The `furby/` package keeps a trimmed, focused subset of the PyFluff connection and
+protocol code (the CLI/API server, MCP server and DLC upload tooling are not
+included). See `THIRD_PARTY_NOTICES.md` for the full license texts.
+
 Furby is a trademark of Hasbro. This project is not affiliated with Hasbro.
 
 Enjoy!
