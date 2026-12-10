@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "team": "Mario Fireballs",
+  "address": null,
+  "personality": "auto",
+  "dlc_filename": "SWAPOFWA.DLC",
+  "scan_timeout_seconds": 8.0,
+  "reconnect_delay_seconds": 5.0,
+  "reaction_cooldown_seconds": 0.6,
+  "notify_connection": true
+}

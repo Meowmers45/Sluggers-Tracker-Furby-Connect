@@ -3,12 +3,18 @@ dist/
 *.exe
 *.zip
 
+# Local Furby settings (contains a Bluetooth address)
+furby_config.json
+.DS_Store
+
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
 .Python
 *.so
+.pytest_cache/
+.ruff_cache/
 
 # Virtual environments
 .venv/

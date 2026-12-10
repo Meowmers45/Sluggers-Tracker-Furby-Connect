@@ -1,5 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
+
+hiddenimports = []
+if sys.platform == "win32":
+    # bleak's Windows backend uses the winrt namespace packages, which
+    # PyInstaller cannot always discover from the conditional import alone.
+    try:
+        from PyInstaller.utils.hooks import collect_submodules
+
+        hiddenimports = collect_submodules("winrt")
+    except Exception:
+        hiddenimports = ["winrt"]
+
 
 a = Analysis(
     ["stat_tracker.py"],
@@ -9,7 +22,7 @@ a = Analysis(
         ("Stat_Template_DO_NOT_REMOVE.xlsx", "."),
         ("MemoryHandling/team_branding.json", "MemoryHandling"),
     ],
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

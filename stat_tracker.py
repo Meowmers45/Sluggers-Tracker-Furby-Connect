@@ -1,12 +1,27 @@
-import time
-import sys
+import argparse
+import atexit
 import logging
+import sys
+import time
+from dataclasses import replace
+from enum import Enum
 from pathlib import Path
+
 import dolphin_memory_engine as dme
+
 import outputter as out
 from dolphin_mem import Data, read_data
-from MemoryHandling.sluggers_data import Field, Player, Team, Game, NO_PLAYER, NO_TEAM
-from enum import Enum
+from furby.actions import GameEvent
+from furby.config import (
+    DEFAULT_CONFIG_FILENAME,
+    FurbyConfig,
+    FurbyConfigError,
+    load_config,
+    with_overrides,
+)
+from furby.reactor import FurbyReactor
+from furby.setup import maybe_run_setup
+from MemoryHandling.sluggers_data import NO_PLAYER, NO_TEAM, Field, Game, Player, Team
 
 # Used to track the last pitch's ID that was processed to avoid processing the same pitch multiple times during replays.
 last_pitch_id_processed = -1
@@ -151,6 +166,159 @@ class MatchContext:
         self.double_play_flag: bool = False
         self.triple_play_flag: bool = False
         self.star_swing_flag: bool = False
+
+
+# --- Furby integration -------------------------------------------------------
+# The reactor is created in __main__ after the config/CLI are parsed.  Keeping
+# it module-level lets the many existing event-logging sites emit reactions
+# without threading a new parameter through every state function.
+furby_reactor: FurbyReactor | None = None
+
+
+def _known_team_labels() -> list[str]:
+    """Return every full and short team name from team_branding.json."""
+
+    labels: list[str] = []
+    for key in sorted(Team.TEAM_BRANDING):
+        full_name = Team.TEAM_BRANDING.get(key)
+        if full_name:
+            labels.append(full_name)
+        short_name = Team.TEAM_BRANDING_SHORT.get(key)
+        if short_name:
+            labels.append(short_name)
+    return labels
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=('Sluggers Stat Tracker with optional Furby Connect reactions.'),
+    )
+    parser.add_argument(
+        "--furby-config",
+        default=DEFAULT_CONFIG_FILENAME,
+        help=f"Path to the Furby settings file (default: {DEFAULT_CONFIG_FILENAME}).",
+    )
+    parser.add_argument(
+        "--furby-setup",
+        action="store_true",
+        help="Run the interactive Furby first-run setup, even if a config exists.",
+    )
+    parser.add_argument(
+        "--no-furby",
+        action="store_true",
+        help="Disable Furby Connect reactions for this run.",
+    )
+    parser.add_argument(
+        "--furby-team",
+        help="Team for the Furby to root for (full or short team name).",
+    )
+    parser.add_argument(
+        "--furby-address",
+        help="Furby Bluetooth address; omit to scan automatically.",
+    )
+    parser.add_argument(
+        "--furby-personality",
+        help="base, dj, princess, ninja, pirate, cat, popstar, or auto.",
+    )
+    return parser.parse_args(argv)
+
+
+def _configure_furby(args: argparse.Namespace) -> FurbyConfig:
+    """Load the config, run first-run setup, and apply CLI overrides."""
+
+    if args.no_furby:
+        try:
+            config = load_config(args.furby_config)
+        except FurbyConfigError as exc:
+            log.warning("Furby config could not be read: %s", exc)
+            config = FurbyConfig()
+        return replace(config, enabled=False)
+
+    has_override = any(
+        value is not None
+        for value in (args.furby_team, args.furby_address, args.furby_personality)
+    )
+    if has_override and not args.furby_setup:
+        # A CLI override is an explicit choice; do not block on first-run
+        # prompts just because furby_config.json does not exist yet.
+        try:
+            config = load_config(args.furby_config)
+        except FurbyConfigError as exc:
+            log.warning("Furby config could not be read: %s", exc)
+            config = FurbyConfig()
+        try:
+            return with_overrides(
+                config,
+                team=args.furby_team,
+                address=args.furby_address,
+                personality=args.furby_personality,
+                enabled=True,
+            )
+        except FurbyConfigError as exc:
+            log.error("Invalid Furby option: %s", exc)
+            return replace(config, enabled=False)
+
+    try:
+        config = maybe_run_setup(
+            args.furby_config,
+            _known_team_labels(),
+            force=args.furby_setup,
+        )
+    except Exception:
+        log.exception("Furby setup failed; continuing without Furby reactions.")
+        return FurbyConfig()
+
+    if has_override:
+        try:
+            config = with_overrides(
+                config,
+                team=args.furby_team,
+                address=args.furby_address,
+                personality=args.furby_personality,
+                enabled=True,
+            )
+        except FurbyConfigError as exc:
+            log.error("Invalid Furby option: %s", exc)
+            config = replace(config, enabled=False)
+    return config
+
+
+def _furby_event(event: GameEvent, team: Team | None = None) -> None:
+    """Emit a reaction without ever interrupting stat tracking."""
+
+    reactor = furby_reactor
+    if reactor is None:
+        return
+    try:
+        reactor.on_event(event, team)
+    except Exception:
+        log.exception("Furby reaction failed; continuing stat tracking.")
+
+
+def _furby_match_start(team1: Team, team2: Team) -> None:
+    reactor = furby_reactor
+    if reactor is None:
+        return
+    try:
+        reactor.on_match_start(team1, team2)
+    except Exception:
+        log.exception("Furby match setup failed; continuing stat tracking.")
+
+
+def _furby_match_end(team1: Team, team2: Team) -> None:
+    reactor = furby_reactor
+    if reactor is None:
+        return
+    if team1.score.value > team2.score.value:
+        winner: Team | None = team1
+    elif team2.score.value > team1.score.value:
+        winner = team2
+    else:
+        winner = None
+    try:
+        reactor.on_match_end(winner)
+    except Exception:
+        log.exception("Furby end-of-game reaction failed; continuing.")
 
 
 # Holds a snapshot of the game state at the time of each pitch. Used to check for changes that can't be tracked live during the pitch and update stats accordingly at the start of the next pitch.
@@ -414,6 +582,7 @@ def _check_count_changes(game: Game, pitcher: Player, batter: Player, mc: MatchC
         mc.pitcher.stats.pitching.walks += 1
         mc.batter.stats.batting.walks += 1
         log.info(f"{mc.pitcher.name} walked {mc.batter.name}!")
+        _furby_event(GameEvent.WALK, game.offense_team)
         mc.plate_appearance_completed = True
         mc.at_bat_eligible = False
         #log.info(f"{mc.batter.name}'s plate appearance completed with a walk.")
@@ -433,6 +602,7 @@ def _check_count_changes(game: Game, pitcher: Player, batter: Player, mc: MatchC
         if catcher is not NO_PLAYER:
             catcher.stats.fielding.putouts += 1
         log.info(f"{mc.pitcher.name} struck out {mc.batter.name}!")
+        _furby_event(GameEvent.STRIKEOUT, game.defense_team)
         mc.at_bat_eligible = True
         mc.plate_appearance_completed = True
         #log.info(f"{mc.batter.name}'s plate appearance completed with a strikeout.")
@@ -470,6 +640,7 @@ def _check_if_steal_success(game: Game, runner: Player, base_num: int, mc: Match
         stolen_bases = runner.baserunner_info.base_num - steal_base_num
         if player is runner and (stolen_bases > 0) or player in mc.runners_scored_this_pitch:
             log.info(f"{runner.name} stole a base!")
+            _furby_event(GameEvent.STOLEN_BASE, game.offense_team)
             runner.stats.running.stolen_bases += stolen_bases
 
 
@@ -514,6 +685,7 @@ def _check_for_bobble(game: Game, mc: MatchContext) -> list[Player]:
             defender.def_position.bobble_flag.refresh()
             if defender.def_position.bobble_flag.value in [2, 3, 4, 5, 6] and defender not in mc.live_bobblers:
                 log.info(f"{defender.name} bobbled the ball!")
+                _furby_event(GameEvent.ERROR, game.offense_team)
                 defender.stats.fielding.bobbles += 1
                 bobblers_this_tick.append(defender)
                 mc.live_bobblers.append(defender)
@@ -536,6 +708,7 @@ def _check_for_star_swing_usage(game: Game, offense_meter: int, mc: MatchContext
         mc.star_swing_flag = True
         mc.batter.stats.batting.raw_stars_used += meter_cost
         log.info(f"{mc.batter.name} used a star swing!")
+        _furby_event(GameEvent.STAR_SWING, game.offense_team)
 
 def _check_for_star_pitch_usage(game: Game, defense_meter: int, mc: MatchContext):
     """Checks if the pitcher threw a star pitch and awards the stat"""
@@ -546,6 +719,7 @@ def _check_for_star_pitch_usage(game: Game, defense_meter: int, mc: MatchContext
         mc.pitcher.stats.pitching.star_pitches += 1
         mc.pitcher.stats.pitching.raw_stars_used += meter_cost
         log.info(f"{mc.pitcher.name} used a star pitch!")
+        _furby_event(GameEvent.STAR_PITCH, game.defense_team)
 
 def _process_last_pitch_snapshot(game: Game, mc: MatchContext, last_pitch: PitchSnapshot):
     """Checks for changes since last pitch that currently can't be tracked live and updates stats accordingly."""
@@ -559,6 +733,7 @@ def _process_last_pitch_snapshot(game: Game, mc: MatchContext, last_pitch: Pitch
     
     
     if last_pitch.inside_the_park_hr_flag and not last_pitch.home_run_flag:
+        _furby_event(GameEvent.HOME_RUN, last_pitch.offense_team)
         last_pitch.batter.stats.batting.home_runs += 1
         last_pitch.batter.stats.batting.inside_the_park_home_runs += 1
         last_pitch.pitcher.stats.pitching.home_runs_allowed += 1
@@ -583,6 +758,9 @@ def _process_last_pitch_snapshot(game: Game, mc: MatchContext, last_pitch: Pitch
         last_pitch.pitcher.stats.pitching.hits_allowed += 1
        #log.debug(f"{last_pitch.batter.name} has {last_pitch.batter.stats.batting.hits} hits!")
         log.debug(f"{last_pitch.pitcher.name} has allowed {last_pitch.pitcher.stats.pitching.hits_allowed} hits!")
+        # Home runs already produced their own reaction above/below.
+        if not (last_pitch.home_run_flag or last_pitch.inside_the_park_hr_flag):
+            _furby_event(GameEvent.HIT, last_pitch.offense_team)
         
         if last_pitch.potential_rbis > 0:
             if last_pitch.double_play_flag or last_pitch.triple_play_flag:
@@ -705,9 +883,11 @@ def _record_out(game: Game, mc: MatchContext, last_holder: Player, last_thrower:
     match game.this_pitch.outs.value:
         case 2:
             log.info("Double play!")
+            _furby_event(GameEvent.DOUBLE_PLAY, game.defense_team)
             mc.double_play_flag = True
         case 3:
             log.info("Triple play!")
+            _furby_event(GameEvent.TRIPLE_PLAY, game.defense_team)
             mc.double_play_flag = False
             mc.triple_play_flag = True
     
@@ -768,6 +948,7 @@ def _record_out(game: Game, mc: MatchContext, last_holder: Player, last_thrower:
     
     if any(runner == out_runner for runner, _ in mc.steal_attempters):
         log.info(f"{out_runner.name} was caught stealing!")
+        _furby_event(GameEvent.CAUGHT_STEALING, game.defense_team)
         out_runner.stats.running.caught_stealing += 1
         if mc.outs == 3:
             mc.plate_appearance_completed = False
@@ -885,6 +1066,10 @@ def _record_score_change(game: Game, mc: MatchContext, sacrifice_possible: bool)
         if scorer is not NO_PLAYER:
             mc.runners_scored_this_pitch.append(scorer)
             log.info(f"{scorer.name} recorded a run!")
+            # A home run already triggers its own, larger reaction; do not also
+            # fire a run reaction for every runner crossing the plate.
+            if not mc.home_run_flag:
+                _furby_event(GameEvent.RUN_SCORED, game.offense_team)
             scorer.stats.running.runs += 1
             #log.debug(f"{scorer.name} has now scored {scorer.stats.running.runs} runs.")
             if scorer.baserunner_info is not None:
@@ -1354,6 +1539,8 @@ def end_score_screen_state(state: Field, team1: Team, team2: Team, mc: MatchCont
     else:
         log.info("The game ended in a tie!")
 
+    _furby_match_end(team1, team2)
+
     while state.display == "END_SCORE_SCREEN":
         state.refresh()
 
@@ -1397,6 +1584,7 @@ def hr_base_celebration_state(state: Field, mc: MatchContext, last_pitch: PitchS
     else:
         log.info(f"{mc.batter.name} hits a homer off of {mc.pitcher.name}!")
     
+    _furby_event(GameEvent.HOME_RUN, game.offense_team)
     mc.batter.stats.batting.home_runs += 1
     if mc.star_swing_flag:
         mc.batter.stats.batting.star_homeruns += 1
@@ -1487,6 +1675,12 @@ def _rematch_state(state: Field, old_game: Game, old_team1: Team, old_team2: Tea
 
 # ------Main Code-------
 if __name__ == "__main__":
+    args = _parse_args()
+    furby_config = _configure_furby(args)
+    furby_reactor = FurbyReactor(furby_config)
+    furby_reactor.start()
+    atexit.register(furby_reactor.close)
+
     TEAM1_ADDRESSES = {
         "base_address_list": [0x8131B4B9 + i * 0x8E for i in range(9)],
         "stamina_address_list": [0x900D61A0 + i * 0x20 for i in range(9)],
@@ -1562,6 +1756,9 @@ if __name__ == "__main__":
         if match_start == 2:
             _assign_score_and_meter_fields(game)
 
+        # Arm Furby reactions for this game (PitchSnapshot refreshed every pitch).
+        _furby_match_start(team1, team2)
+
         while game.being_played:
             match state.display:
                 case "BATTING":
@@ -1589,6 +1786,7 @@ if __name__ == "__main__":
                 case "REMATCH":
                     _clear_log_cache()
                     game, team1, team2, match_context, last_pitch = _rematch_state(state, game, team1, team2, match_context, last_pitch)
+                    _furby_match_start(team1, team2)
                     while state.display == "REMATCH":
                         state.refresh()
                 case _ if state.value not in game.STATE:

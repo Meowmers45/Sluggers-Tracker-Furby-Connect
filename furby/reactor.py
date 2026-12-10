@@ -1,0 +1,269 @@
+"""Turn Sluggers game events into Furby reactions."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable
+
+from furby.actions import (
+    CONNECTED,
+    PERSONALITIES,
+    PERSONALITY_ACTIONS,
+    PRIORITY_EVENTS,
+    SAD,
+    SURPRISED,
+    VICTORY,
+    GameEvent,
+    Personality,
+    event_cooldown,
+    reaction_actions,
+)
+from furby.bridge import FurbyBridge
+from furby.config import FurbyConfig, resolve_personality
+from furby.protocol import DlcScanResult
+from furby.teams import resolve_root_team, team_labels
+
+log = logging.getLogger("furby.reactor")
+
+
+class FurbyReactor:
+    """Decide which Furby reaction belongs to each game event.
+
+    All public methods are safe to call from the stat-tracker thread.  The
+    readiness callback runs on the BLE thread and only takes the reactor lock
+    for short, non-blocking bookkeeping.
+    """
+
+    def __init__(
+        self,
+        config: FurbyConfig,
+        *,
+        bridge: FurbyBridge | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.config = config
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._bridge = bridge or FurbyBridge(config, on_ready=self._on_bridge_ready)
+        self._active_match = False
+        self._match_number = 0
+        self._root_team: object | None = None
+        self._personality = Personality.BASE
+        self._personality_applied = False
+        self._last_event_at: dict[GameEvent, float] = {}
+        self._last_any_at = 0.0
+        self._reaction_counts: Counter[tuple[GameEvent, bool]] = Counter()
+        self._missing_dlc_logged: set[int] = set()
+
+    @property
+    def bridge(self) -> FurbyBridge:
+        return self._bridge
+
+    def start(self) -> None:
+        if not self.config.enabled:
+            log.info("Furby reactions are disabled in the configuration.")
+            return
+        log.info(
+            "Starting Furby integration (rooting for %s, personality: %s).",
+            self.config.team or "<not set>",
+            self.config.personality,
+        )
+        self._bridge.start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._active_match = False
+        # Do not hold up process exit if Bluetooth is mid-scan; the thread is a
+        # daemon and will be torn down by the interpreter if it outlives this.
+        self._bridge.stop(timeout=1.0)
+
+    def on_match_start(self, team1: object, team2: object) -> None:
+        """Resolve the rooting team and arm personality changes for a new game."""
+
+        if not self.config.enabled:
+            return
+
+        with self._lock:
+            self._active_match = True
+            self._match_number += 1
+            self._root_team = resolve_root_team(self.config.team, team1, team2)
+            self._personality = self._choose_personality()
+            self._personality_applied = False
+            self._last_event_at.clear()
+            self._last_any_at = 0.0
+            self._reaction_counts.clear()
+
+            root = self._root_team
+            if root is None:
+                available = ", ".join(
+                    label for team in (team1, team2) for label in team_labels(team)
+                )
+                log.error(
+                    "Could not match the configured Furby team %r to this game (%s). "
+                    "Furby reactions will stay off for this game.",
+                    self.config.team,
+                    available,
+                )
+            else:
+                log.info(
+                    "Furby is rooting for %s (%s); personality: %s.",
+                    getattr(root, "name", root),
+                    getattr(root, "short_name", "?"),
+                    self._personality.label,
+                )
+
+        self._apply_personality()
+
+    def on_match_end(self, winner: object | None) -> None:
+        """Send one final reaction for a win, loss or tie."""
+
+        if not self.config.enabled:
+            return
+
+        with self._lock:
+            if not self._active_match:
+                return
+            self._active_match = False
+            root = self._root_team
+            if root is None:
+                return
+            if winner is None:
+                action = SURPRISED
+                result = "tie"
+            elif winner is root:
+                action = VICTORY
+                result = "win"
+            else:
+                action = SAD
+                result = "loss"
+
+            if self._bridge.connected and self._bridge.send_action(action):
+                log.info(
+                    "Furby final reaction (%s): %s %s",
+                    result,
+                    action.label,
+                    action.code,
+                )
+
+    def on_event(self, event: GameEvent, team: object | None) -> None:
+        """Queue a reaction for a game event, subject to cooldowns."""
+
+        if not self.config.enabled or team is None:
+            return
+
+        with self._lock:
+            if not self._active_match or self._root_team is None:
+                return
+            favored = team is self._root_team
+            now = self._clock()
+            if (
+                event not in PRIORITY_EVENTS
+                and now - self._last_any_at < self.config.reaction_cooldown_seconds
+            ):
+                return
+            last = self._last_event_at.get(event, float("-inf"))
+            if now - last < event_cooldown(event):
+                return
+            if not self._bridge.connected:
+                log.debug("Furby is not connected; skipping reaction for %s", event.label)
+                return
+
+            actions = reaction_actions(event, favored)
+            if not actions:
+                return
+            reaction_key = (event, favored)
+            action = actions[self._reaction_counts[reaction_key] % len(actions)]
+            if not self._bridge.send_action(action):
+                return
+
+            self._reaction_counts[reaction_key] += 1
+            self._last_event_at[event] = now
+            self._last_any_at = now
+            side = "for" if favored else "against"
+            log.info(
+                "Furby reaction: %s %s -> %s %s",
+                event.label,
+                side,
+                action.label,
+                action.code,
+            )
+
+    def _choose_personality(self) -> Personality:
+        """Use the configured personality, or rotate on automatic."""
+
+        try:
+            selected = resolve_personality(self.config.personality)
+        except ValueError:
+            selected = None
+        if selected is not None:
+            return selected
+        return PERSONALITIES[(self._match_number - 1) % len(PERSONALITIES)]
+
+    def _on_bridge_ready(self, scan: DlcScanResult) -> None:
+        """Called by the BLE thread after a connection and DLC scan."""
+
+        if self.config.notify_connection:
+            self._bridge.send_action(CONNECTED)
+
+        with self._lock:
+            match_number = self._match_number
+            if scan.found:
+                slot = scan.matched_slot
+                log.info(
+                    "SWAPOFWA.DLC detected in Furby slot %s%s.",
+                    getattr(slot, "slot", "?"),
+                    "" if getattr(slot, "active", False) else " (not active)",
+                )
+            elif self._active_match and match_number not in self._missing_dlc_logged:
+                self._missing_dlc_logged.add(match_number)
+                log.warning(
+                    "SWAPOFWA.DLC is not installed in any Furby DLC slot. "
+                    "Personality changes are unavailable until it is installed."
+                )
+
+        self._apply_personality()
+
+    def _apply_personality(self) -> None:
+        """Send the personality action once per game, if the DLC is present."""
+
+        with self._lock:
+            if not self._active_match or self._personality_applied:
+                return
+            scan = self._bridge.dlc_scan
+            if scan is None:
+                # The BLE thread has not finished its first DLC scan yet.  The
+                # readiness callback will call this method again when it has.
+                return
+            if not scan.found:
+                if self._match_number not in self._missing_dlc_logged:
+                    self._missing_dlc_logged.add(self._match_number)
+                    log.warning(
+                        "SWAPOFWA.DLC is not installed in any Furby DLC slot. "
+                        "Personality changes are unavailable until it is installed."
+                    )
+                return
+            if not self._bridge.connected:
+                return
+
+            slot = scan.matched_slot
+            if slot is not None and not slot.active:
+                log.warning(
+                    "SWAPOFWA.DLC is in slot %s but is not active; activate it in "
+                    "the Furby app if the personality change does not take effect.",
+                    slot.slot,
+                )
+
+            action = PERSONALITY_ACTIONS[self._personality]
+            if self._bridge.send_action(action):
+                self._personality_applied = True
+                log.info(
+                    "Changing Furby personality to %s with %s.",
+                    self._personality.label,
+                    action.code,
+                )
+
+
+__all__ = ["FurbyReactor"]
