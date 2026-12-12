@@ -79,6 +79,32 @@ WHINE = Action(3, 4, 1, 0, "whining")
 SAD = Action(3, 4, 1, 2, 'whimper')
 SURPRISED = Action(20, 0, 0, 0, '"huh! What was that?"')
 
+# Play-by-play reactions: every pitch, contact, ball state change and score.
+# Bluefluff lists inputs 1-6 as generic reactions, 7 as farts/burps and 20 as
+# reactions to loud noises.
+BALL_ONE = Action(32, 0, 1, 0, '"hmm, not so sure"')
+STRIKE_CALL = Action(32, 0, 1, 1, '"noo likey!"')
+BATTER_HIT = Action(20, 0, 0, 0, '"huh! What was that?"')
+BALL_HIT = Action(20, 0, 0, 1, '"eeeeh!" relieved giggle')
+BALL_LOOSE = Action(20, 0, 0, 3, '"eh, um, okay"')
+BALL_THROWN = Action(20, 0, 0, 2, 'stammering "kah hearing things?"')
+BALL_HELD = Action(4, 2, 0, 0, 'snoring "doo? Oh, hi!"')
+BALL_CAUGHT = Action(20, 0, 1, 1, "mumbling")
+FOUL_BALL = Action(20, 0, 1, 0, '"uh uh uh ah" scream')
+FAIR_BALL = Action(32, 0, 0, 1, '"so in to this!"')
+PLAY_START = Action(32, 0, 2, 0, '"feel, cozy"')
+PLAY_PAUSED = Action(32, 0, 2, 1, '"huh? Not tired!" yawn')
+SCORE_UPDATE = Action(6, 3, 0, 0, '"oh," chuckle')
+INNING_CHANGE = Action(6, 2, 0, 1, '"huh!? Oh way…" giggle, yawn')
+NEW_BATTER = Action(32, 0, 3, 0, '"caaan dig it"')
+PITCHER_CHANGE = Action(32, 0, 3, 1, '"may-may oo-nye?"')
+PICKOFF = Action(6, 3, 0, 3, '"huh, woah woah woah"')
+BUDDY_JUMP = Action(20, 0, 1, 3, '"gah, what dat what dat who de what why!"')
+GROUND_OUT = Action(32, 0, 4, 1, '"gets all of the food, yes yes"')
+BIG_SCORE = Action(7, 0, 0, 4, 'musical fart "triple threat"')
+COMEBACK = Action(34, 0, 0, 1, "THX-ish noise")
+REPLAY = Action(35, 0, 0, 0, '"oooh, pick a good one!"')
+
 
 class GameEvent(Enum):
     """Game events that can produce a Furby reaction."""
@@ -95,6 +121,30 @@ class GameEvent(Enum):
     CAUGHT_STEALING = "caught stealing"
     STAR_SWING = "star swing"
     STAR_PITCH = "star pitch"
+    STAR_HIT = "star hit"
+    BATTER_HIT = "batter hit"
+    BALL_HIT = "ball hit"
+    BALL_THROWN = "ball thrown"
+    BALL_LOOSE = "ball loose"
+    BALL_HELD = "ball held"
+    BALL_CAUGHT = "ball caught"
+    FOUL_BALL = "foul ball"
+    FAIR_BALL = "fair ball"
+    GROUND_OUT = "ground out"
+    BUDDY_JUMP = "buddy jump"
+    PICKOFF = "pickoff"
+    BEAN_BALL = "hit by pitch"
+    SAC_FLY = "sacrifice fly"
+    BALL = "ball"
+    STRIKE = "strike"
+    INNING_CHANGE = "inning change"
+    SCORE_UPDATE = "score update"
+    BIG_SCORE = "big score"
+    COMEBACK = "comeback"
+    NEW_BATTER = "new batter"
+    PITCHER_CHANGE = "pitcher change"
+    PLAY_PAUSED = "game paused"
+    REPLAY = "replay"
 
     @property
     def label(self) -> str:
@@ -153,6 +203,103 @@ REACTION_TABLE: dict[GameEvent, dict[bool, tuple[Action, ...]]] = {
         True: (LAUGH,),
         False: (SURPRISED,),
     },
+    GameEvent.STAR_HIT: {
+        True: (HUG, CHEER_ALT),
+        False: (GROAN, DISAPPOINTED),
+    },
+    GameEvent.BATTER_HIT: {
+        True: (BATTER_HIT,),
+        False: (BATTER_HIT,),
+    },
+    GameEvent.BALL_HIT: {
+        True: (BALL_HIT,),
+        False: (BALL_HIT,),
+    },
+    GameEvent.BALL_THROWN: {
+        True: (BALL_THROWN,),
+        False: (BALL_THROWN,),
+    },
+    GameEvent.BALL_LOOSE: {
+        True: (BALL_LOOSE,),
+        False: (BALL_LOOSE,),
+    },
+    GameEvent.BALL_HELD: {
+        True: (BALL_HELD,),
+        False: (BALL_HELD,),
+    },
+    GameEvent.BALL_CAUGHT: {
+        True: (GROAN,),
+        False: (BALL_CAUGHT, LAUGH),
+    },
+    GameEvent.FOUL_BALL: {
+        True: (FOUL_BALL,),
+        False: (FOUL_BALL,),
+    },
+    GameEvent.FAIR_BALL: {
+        True: (FAIR_BALL,),
+        False: (FAIR_BALL,),
+    },
+    GameEvent.GROUND_OUT: {
+        True: (GROUND_OUT,),
+        False: (GROUND_OUT,),
+    },
+    GameEvent.BUDDY_JUMP: {
+        True: (BUDDY_JUMP,),
+        False: (BUDDY_JUMP,),
+    },
+    GameEvent.PICKOFF: {
+        True: (PICKOFF,),
+        False: (PICKOFF,),
+    },
+    GameEvent.BEAN_BALL: {
+        True: (WHINE,),
+        False: (SURPRISED,),
+    },
+    GameEvent.SAC_FLY: {
+        True: (CHEER,),
+        False: (GROAN,),
+    },
+    # Reserved for a lead-changing play; no game hook emits it yet.
+    GameEvent.COMEBACK: {
+        True: (COMEBACK,),
+        False: (COMEBACK,),
+    },
+    GameEvent.BALL: {
+        True: (BALL_ONE,),
+        False: (BALL_ONE,),
+    },
+    GameEvent.STRIKE: {
+        True: (STRIKE_CALL,),
+        False: (STRIKE_CALL,),
+    },
+    GameEvent.INNING_CHANGE: {
+        True: (INNING_CHANGE,),
+        False: (INNING_CHANGE,),
+    },
+    GameEvent.SCORE_UPDATE: {
+        True: (SCORE_UPDATE,),
+        False: (SCORE_UPDATE,),
+    },
+    GameEvent.BIG_SCORE: {
+        True: (BIG_SCORE,),
+        False: (WHINE,),
+    },
+    GameEvent.NEW_BATTER: {
+        True: (NEW_BATTER,),
+        False: (NEW_BATTER,),
+    },
+    GameEvent.PITCHER_CHANGE: {
+        True: (PITCHER_CHANGE,),
+        False: (PITCHER_CHANGE,),
+    },
+    GameEvent.PLAY_PAUSED: {
+        True: (PLAY_PAUSED,),
+        False: (PLAY_PAUSED,),
+    },
+    GameEvent.REPLAY: {
+        True: (REPLAY,),
+        False: (REPLAY,),
+    },
 }
 
 
@@ -171,6 +318,32 @@ EVENT_COOLDOWNS: dict[GameEvent, float] = {
     GameEvent.CAUGHT_STEALING: 6.0,
     GameEvent.STAR_SWING: 5.0,
     GameEvent.STAR_PITCH: 5.0,
+    GameEvent.STAR_HIT: 2.0,
+    # Play-by-play reactions are short and meant to follow the game closely,
+    # so they only get a brief cooldown to protect the Bluetooth link.
+    GameEvent.BATTER_HIT: 0.5,
+    GameEvent.BALL_HIT: 0.5,
+    GameEvent.BALL_THROWN: 0.5,
+    GameEvent.BALL_LOOSE: 0.5,
+    GameEvent.BALL_HELD: 0.5,
+    GameEvent.BALL_CAUGHT: 0.5,
+    GameEvent.FOUL_BALL: 0.5,
+    GameEvent.FAIR_BALL: 0.5,
+    GameEvent.GROUND_OUT: 0.5,
+    GameEvent.BUDDY_JUMP: 0.5,
+    GameEvent.PICKOFF: 0.5,
+    GameEvent.BEAN_BALL: 0.5,
+    GameEvent.SAC_FLY: 0.5,
+    GameEvent.BALL: 0.5,
+    GameEvent.STRIKE: 0.5,
+    GameEvent.INNING_CHANGE: 0.5,
+    GameEvent.SCORE_UPDATE: 0.5,
+    GameEvent.BIG_SCORE: 2.0,
+    GameEvent.COMEBACK: 2.0,
+    GameEvent.NEW_BATTER: 0.5,
+    GameEvent.PITCHER_CHANGE: 0.5,
+    GameEvent.PLAY_PAUSED: 0.5,
+    GameEvent.REPLAY: 0.5,
 }
 
 # Home runs and end-of-game reactions should not be suppressed by the global

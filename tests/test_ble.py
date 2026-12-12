@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-import pytest
-
 import furby.ble as ble
+import pytest
 from furby.actions import Action
 from furby.ble import (
     FurbyBleClient,

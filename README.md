@@ -80,6 +80,7 @@ You can also edit `furby_config.json` directly. See
   "scan_timeout_seconds": 8.0,
   "reconnect_delay_seconds": 5.0,
   "reaction_cooldown_seconds": 0.6,
+  "dlc_settle_seconds": 10.0,
   "notify_connection": true
 }
 ```
@@ -87,6 +88,12 @@ You can also edit `furby_config.json` directly. See
 `address` can be a platform Bluetooth address; leave it as `null` to scan for a
 device named "Furby". If more than one Furby is nearby, set the address to
 avoid connecting to the wrong one.
+
+`dlc_settle_seconds` is the pause between connecting and the first action. A
+Furby is still busy reading its own DLC files right after it answers the slot
+queries, so the tracker waits this long, re-checks the DLC slots, and only
+then changes personality and starts reacting. The value is capped at 20
+seconds; use `0` to send immediately.
 
 ### Command-line options
 
@@ -126,14 +133,25 @@ All actions are documented in the [Bluefluff action list](https://github.com/Jei
 | Star swing / star pitch | cheer / laugh | surprised |
 | Game over | "yes! The day is ours" | sad whimper |
 
-Reactions have per-event cooldowns so a busy inning does not flood the Bluetooth
-link. Home runs are treated as priority reactions.
+On top of the outcomes above, the Furby follows the play-by-play: every ball,
+strike, contact (barrel hit and ball in play), fair/foul ball, catch, throw,
+loose ball, fielder holding the ball, ground out, sacrifice fly, hit by pitch,
+steal, pickoff, buddy jump, star move and star hit, every scoring play (with an
+extra celebration for multi-run scoring plays), plus inning changes, new
+batters, pitcher changes, replays, pauses and the final result.
+
+Reactions have per-event cooldowns (0.5 seconds for the play-by-play events)
+and a short global cooldown (`reaction_cooldown_seconds`) so a busy inning does
+not flood the Bluetooth link. Home runs are treated as priority reactions.
 
 ### Personalities and SWAPOFWA.DLC
 At connect time the tracker asks the Furby for its DLC slot allocation
-(GeneralPlus command `0x72`) and then reads each filled slot (`0x73`). If a slot
-is named `SWAPOFWA` (the eight-character name Furby reports for
-`SWAPOFWA.DLC`), personality changes are enabled.
+(GeneralPlus command `0x72`) and then reads each filled slot (`0x73`). After the
+settle window it repeats the check, because a Furby that has just connected may
+still be finishing work on its DLC files and report stale slots. If a slot is
+named `SWAPOFWA` (the eight-character name Furby reports for `SWAPOFWA.DLC`),
+personality changes are enabled and the personality action is sent ahead of any
+queued reactions.
 
 The personality actions are the ones requested for this project:
 
@@ -162,6 +180,8 @@ change does not take effect.
 - **Personality never changes:** the tracker did not find `SWAPOFWA` in a DLC
   slot. Use the Furby app to check that the file is installed and active. The
   base action list marks input 73 as empty; these actions are enabled by the DLC.
+  If the Furby was still loading its files at connect time, raise
+  `dlc_settle_seconds` (up to 20).
 - **`bleak` is missing:** install the requirements again with `pip install -r
   requirements.txt`. The rest of the stat tracker still runs without Furby
   support if the import fails.

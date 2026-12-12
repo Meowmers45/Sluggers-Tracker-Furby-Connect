@@ -7,5 +7,6 @@
   "scan_timeout_seconds": 8.0,
   "reconnect_delay_seconds": 5.0,
   "reaction_cooldown_seconds": 0.6,
+  "dlc_settle_seconds": 10.0,
   "notify_connection": true
 }

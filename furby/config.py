@@ -13,6 +13,10 @@ from furby.protocol import DEFAULT_DLC_FILENAME
 
 DEFAULT_CONFIG_FILENAME = "furby_config.json"
 
+# Furby keeps working through its DLC slots for a while after a connection or
+# DLC query; personality actions must wait for it to settle.
+MAX_DLC_SETTLE_SECONDS = 20.0
+
 PERSONALITY_CHOICES: tuple[str, ...] = (
     "auto",
     "base",
@@ -41,6 +45,7 @@ class FurbyConfig:
     scan_timeout_seconds: float = 8.0
     reconnect_delay_seconds: float = 5.0
     reaction_cooldown_seconds: float = 0.6
+    dlc_settle_seconds: float = 10.0
     notify_connection: bool = True
 
 
@@ -72,6 +77,15 @@ def _as_positive_float(value: Any, field: str, *, allow_zero: bool = False) -> f
     if not allow_zero and number <= 0:
         raise FurbyConfigError(f"'{field}' must be greater than zero")
     return number
+
+
+def _as_settle_seconds(value: Any) -> float:
+    seconds = _as_positive_float(value, "dlc_settle_seconds", allow_zero=True)
+    if seconds > MAX_DLC_SETTLE_SECONDS:
+        raise FurbyConfigError(
+            f"'dlc_settle_seconds' must be between 0 and {MAX_DLC_SETTLE_SECONDS:g}"
+        )
+    return seconds
 
 
 def normalize_personality(value: Any) -> str:
@@ -150,6 +164,9 @@ def config_from_mapping(data: dict[str, Any]) -> FurbyConfig:
             "reaction_cooldown_seconds",
             allow_zero=True,
         ),
+        dlc_settle_seconds=_as_settle_seconds(
+            data.get("dlc_settle_seconds", defaults.dlc_settle_seconds)
+        ),
         notify_connection=_as_bool(
             data.get("notify_connection", defaults.notify_connection),
             "notify_connection",
@@ -205,6 +222,7 @@ def with_overrides(
 
 __all__ = [
     "DEFAULT_CONFIG_FILENAME",
+    "MAX_DLC_SETTLE_SECONDS",
     "PERSONALITY_CHOICES",
     "FurbyConfig",
     "FurbyConfigError",

@@ -570,10 +570,14 @@ def _check_count_changes(game: Game, pitcher: Player, batter: Player, mc: MatchC
     ball_happened = record_if_increased(game.balls.value, mc.balls, 
                         (mc.pitcher.stats.pitching, "balls"),
                         label = f"Ball {game.balls.value}.")
+    if ball_happened and game.balls.value < 4:
+        _furby_event(GameEvent.BALL, game.defense_team)
     
     strike_happened = record_if_increased(game.strikes.value, mc.strikes,
                         (mc.pitcher.stats.pitching, "strikes"),
                         label = f"Strike {game.strikes.value}.")
+    if strike_happened and game.strikes.value < 3:
+        _furby_event(GameEvent.STRIKE, game.defense_team)
     
     out_happened = record_if_increased(game.outs.value, mc.outs,
                         (mc.pitcher.stats.pitching, "outs_pitched"),)
@@ -650,6 +654,7 @@ def _check_for_bean_ball(game: Game, mc: MatchContext):
         mc.batter.stats.batting.hit_by_pitch += 1
         mc.pitcher.stats.pitching.bean_balls += 1
         log.info(f"{mc.batter.name} was hit by a pitch!")
+        _furby_event(GameEvent.BEAN_BALL, game.offense_team)
         mc.bean_ball_flag = True
         mc.at_bat_eligible = False
         log.info("at_bat_eligible = Due to bean Ball")
@@ -675,6 +680,7 @@ def _check_if_ball_was_hit(game: Game, offense_meter: int, mc: MatchContext):
         #log.debug(f"{mc.baserunners[0].name} - {mc.num_baserunners}")
         mc.steal_attempters = []
         mc.ball_hit_flag = True
+        _furby_event(GameEvent.BATTER_HIT, game.offense_team)
 
 
 def _check_for_bobble(game: Game, mc: MatchContext) -> list[Player]:
@@ -758,6 +764,8 @@ def _process_last_pitch_snapshot(game: Game, mc: MatchContext, last_pitch: Pitch
         last_pitch.pitcher.stats.pitching.hits_allowed += 1
        #log.debug(f"{last_pitch.batter.name} has {last_pitch.batter.stats.batting.hits} hits!")
         log.debug(f"{last_pitch.pitcher.name} has allowed {last_pitch.pitcher.stats.pitching.hits_allowed} hits!")
+        if last_pitch.star_swing_flag:
+            _furby_event(GameEvent.STAR_HIT, last_pitch.offense_team)
         # Home runs already produced their own reaction above/below.
         if not (last_pitch.home_run_flag or last_pitch.inside_the_park_hr_flag):
             _furby_event(GameEvent.HIT, last_pitch.offense_team)
@@ -844,15 +852,18 @@ def _check_ball_status_change(ball_status: BallPossessionStatus, last_ball_statu
             else:
                 pass
                 #log.debug(f"{current_ball_holder.name} got the ball.")
+            _furby_event(GameEvent.BALL_HELD, game.offense_team)
         elif ball_status == BallPossessionStatus.THROWN:
             #log.debug(f"LAST BALL HOLDER = {last_ball_holder.name}")
             new_thrower = last_ball_holder
             if new_thrower is not NO_PLAYER:
                 pass
                 #log.debug(f"{new_thrower.name} threw the ball.")
+            _furby_event(GameEvent.BALL_THROWN, game.offense_team)
         elif ball_status == BallPossessionStatus.LOOSE:
             #log.debug(f"BLUNDER OCCURRED!!!")
             new_thrower = NO_PLAYER
+            _furby_event(GameEvent.BALL_LOOSE, game.offense_team)
                 
     return current_ball_holder, last_ball_holder, new_thrower
 
@@ -869,12 +880,16 @@ def _check_landing_status(landing_status: BallLandingStatus, last_landing_status
     match landing_status:
         case BallLandingStatus.FOUL:
             log.info("Foul ball!")
+            _furby_event(GameEvent.FOUL_BALL, mc.offense_team)
         case BallLandingStatus.FAIR:
             log.info("Fair ball!")
+            _furby_event(GameEvent.FAIR_BALL, mc.offense_team)
         case BallLandingStatus.FAIR_FIELDED:
             log.info("Fair ball fielded!")
+            _furby_event(GameEvent.FAIR_BALL, mc.offense_team)
         case BallLandingStatus.CAUGHT_OUT:
             log.info(f"{mc.batter.name}'s hit was caught!")
+            _furby_event(GameEvent.BALL_CAUGHT, mc.offense_team)
     
     return True
 
@@ -931,6 +946,13 @@ def _record_out(game: Game, mc: MatchContext, last_holder: Player, last_thrower:
 
     
     log.info(f"{last_holder.name} put {out_runner.name} out!")
+    if (
+        out_runner is mc.batter
+        and landing_status in (BallLandingStatus.FAIR, BallLandingStatus.FAIR_FIELDED)
+        and not mc.double_play_flag
+        and not mc.triple_play_flag
+    ):
+        _furby_event(GameEvent.GROUND_OUT, game.offense_team)
     # Checks for if out can be classified as a specific type of out and awards stats accordingly.
     if last_holder is mc.buddy_jumper:
         log.info(f"{last_holder.name} went high up with the buddy jump to get the out!")
@@ -939,6 +961,7 @@ def _record_out(game: Game, mc: MatchContext, last_holder: Player, last_thrower:
     
     if mc.pickoff_attempt_flag:
         log.info(f"{mc.pitcher.name} picked off {out_runner.name}!")
+        _furby_event(GameEvent.PICKOFF, game.defense_team)
         mc.pitcher.stats.pitching.pickoffs += 1
         mc.pickoff_attempt_flag = False
         if mc.outs == 3:
@@ -1003,6 +1026,10 @@ def _record_score_change(game: Game, mc: MatchContext, sacrifice_possible: bool)
         return
 
     game.runs_this_inning += score_change
+    # Fired even for a home run so every scoring play gets its own reaction.
+    _furby_event(GameEvent.SCORE_UPDATE, game.offense_team)
+    if score_change >= 2:
+        _furby_event(GameEvent.BIG_SCORE, game.offense_team)
     
     if mc.ball_hit_flag:
         mc.potential_rbis += score_change
@@ -1142,6 +1169,7 @@ def check_for_replay(game: Game, mc: MatchContext) -> bool:
 def replay_state(state: Field, game: Game):
     """Loop that waits for replays to finish"""
     log.info("Stat tracking paused for replay.")
+    _furby_event(GameEvent.REPLAY)
     while True:
         state.refresh()
         game.in_replay.refresh()
@@ -1343,6 +1371,7 @@ def fielding_state(state: Field, game: Game, team1: Team, team2: Team, mc: Match
     sacrifice_possible = False
     
     caught_out_complete_flags_set = False
+    ball_hit_reacted = False
     if not mc.ball_hit_flag and not mc.pickoff_attempt_flag and not mc.pitch_thrown_flag:
         mc.pickoff_attempt_flag = True
         log.info(f"{mc.pitcher.name} is attempting a pickoff!")
@@ -1383,10 +1412,16 @@ def fielding_state(state: Field, game: Game, team1: Team, team2: Team, mc: Match
             mc.buddy_jumper = buddy_jumper
             if buddy_jumper is not NO_PLAYER:
                 log.info(f"{buddy_jumper.name} is going up for a buddy jump!")
+                _furby_event(GameEvent.BUDDY_JUMP, game.defense_team)
                 buddy_jumper.stats.fielding.buddy_jump_attempts += 1
                 
         
         
+        if not ball_hit_reacted and mc.ball_hit_flag:
+            # The ball left the bat; react to contact even before its fate is known.
+            ball_hit_reacted = True
+            _furby_event(GameEvent.BALL_HIT, game.offense_team)
+
         if mc.ball_hit_flag and landing_status == BallLandingStatus.CAUGHT_OUT:
             if not caught_out_complete_flags_set:
                 if not mc.plate_appearance_completed:
@@ -1430,6 +1465,7 @@ def mid_inning_transition_state(state: Field, game: Game, team1: Team, team2: Te
     
     mc.inherited_baserunners = []
     log.info("Changing sides!")
+    _furby_event(GameEvent.INNING_CHANGE, game.offense_team)
 
     target_index = game.current_inning.value -1
     if target_index < len(mc.offense_team.score_by_inning): 
@@ -1484,6 +1520,7 @@ def load_next_batter_state(state: Field, game: Game, mc: MatchContext, last_pitc
         last_pitch_id_processed = mc.pitch_id
         
         mc.pitchers_thrown_this_at_bat = []
+        _furby_event(GameEvent.NEW_BATTER, mc.offense_team)
         if mc.plate_appearance_completed:
             mc.pitcher.stats.pitching.batters_faced += 1
             mc.batter.stats.batting.plate_appearances += 1
@@ -1548,6 +1585,7 @@ def end_score_screen_state(state: Field, team1: Team, team2: Team, mc: MatchCont
 def pause_state(state: Field, game: Game, team1: Team, team2: Team, mc: MatchContext):
     check_hook_status()
     log.info("Game paused...")
+    _furby_event(GameEvent.PLAY_PAUSED)
     while state.display == "PAUSE":
         _refresh_game_values(game, team1, team2)
         _update_match_context_values(game, team1, team2, mc)
@@ -1602,6 +1640,7 @@ def change_lineup_state(state: Field, game: Game, team1: Team, team2: Team, mc: 
     check_hook_status()
     print()
     print(f"{game.defense_team.short_name} are changing their defense...")
+    _furby_event(GameEvent.PITCHER_CHANGE, game.defense_team)
     
     current_pitcher = mc.pitcher
     while state.display == "CHANGE_LINEUP":

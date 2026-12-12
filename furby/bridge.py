@@ -7,6 +7,7 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Protocol
 
@@ -44,15 +45,19 @@ class FurbyBridge:
         self,
         config: FurbyConfig,
         *,
-        on_ready: Callable[[DlcScanResult], None] | None = None,
+        on_ready: Callable[..., None] | None = None,
+        on_disconnected: Callable[[], None] | None = None,
         client_factory: Callable[..., _Client] = FurbyBleClient,
     ) -> None:
         self._config = config
         self._on_ready = on_ready
+        self._on_disconnected = on_disconnected
         self._client_factory = client_factory
         self._outbox: queue.Queue[Action] = queue.Queue(maxsize=128)
+        self._priority: deque[Action] = deque(maxlen=16)
         self._lock = threading.Lock()
         self._connected = False
+        self._ready = False
         self._dlc_scan: DlcScanResult | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -61,6 +66,13 @@ class FurbyBridge:
     def connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    @property
+    def ready(self) -> bool:
+        """True once the Furby is connected and its DLC slots are known."""
+
+        with self._lock:
+            return self._ready
 
     @property
     def dlc_scan(self) -> DlcScanResult | None:
@@ -92,17 +104,18 @@ class FurbyBridge:
                 log.debug("Furby BLE thread is still winding down")
         self._thread = None
 
-    def send_action(self, action: Action) -> bool:
+    def send_action(self, action: Action, *, front: bool = False) -> bool:
         """Queue an action without blocking the game loop."""
 
         with self._lock:
-            connected = self._connected
-            dlc_found = bool(self._dlc_scan and self._dlc_scan.found)
-        if not connected:
-            return False
-        if action.input == 73 and not dlc_found:
-            log.debug("Refusing personality action without SWAPOFWA.DLC")
-            return False
+            if not self._connected:
+                return False
+            if action.input == 73 and not (self._dlc_scan and self._dlc_scan.found):
+                log.debug("Refusing personality action without SWAPOFWA.DLC")
+                return False
+            if front:
+                self._priority.append(action)
+                return True
 
         try:
             self._outbox.put_nowait(action)
@@ -157,11 +170,31 @@ class FurbyBridge:
                 scan = await client.scan_dlc_slots()
                 with self._lock:
                     self._dlc_scan = scan
-                if self._on_ready is not None:
-                    try:
-                        self._on_ready(scan)
-                    except Exception:
-                        log.exception("Furby readiness callback failed")
+                    self._ready = True
+                self._notify_ready(scan, settled=False)
+
+                # Furby is still busy with its DLC files after answering the
+                # slot queries; give it time to settle before sending actions.
+                settle_seconds = self._config.dlc_settle_seconds
+                if settle_seconds > 0:
+                    log.info(
+                        "Waiting %.0f seconds for the Furby to finish its DLC file work.",
+                        settle_seconds,
+                    )
+                    await self._sleep_or_stop(settle_seconds)
+                if self._stop.is_set() or not client.connected:
+                    return
+
+                # Re-scan: the personality check must reflect the settled
+                # state, not the first query sent while Furby was still churning.
+                try:
+                    rescan = await client.scan_dlc_slots()
+                    with self._lock:
+                        self._dlc_scan = rescan
+                    self._notify_ready(rescan, settled=True)
+                except Exception as exc:
+                    log.warning("Could not re-check Furby DLC slots: %s", exc)
+
                 await self._pump_actions(client)
             except FurbyUnavailableError:
                 raise
@@ -170,6 +203,13 @@ class FurbyBridge:
             finally:
                 with self._lock:
                     self._connected = False
+                    self._ready = False
+                self._priority.clear()
+                if self._on_disconnected is not None:
+                    try:
+                        self._on_disconnected()
+                    except Exception:
+                        log.exception("Furby disconnect callback failed")
                 try:
                     await client.disconnect()
                 except Exception:
@@ -178,6 +218,28 @@ class FurbyBridge:
 
             if not self._stop.is_set():
                 await self._sleep_or_stop(self._config.reconnect_delay_seconds)
+
+    def _notify_ready(self, scan: DlcScanResult, *, settled: bool) -> None:
+        callback = self._on_ready
+        if callback is None:
+            return
+        try:
+            if settled:
+                callback(scan, settled=True)
+            else:
+                callback(scan)
+        except TypeError:
+            if not settled:
+                # A TypeError here is a real bug in the callback, not a
+                # signature mismatch; let the caller log it.
+                raise
+            try:
+                # Callbacks written before settle support only take the scan.
+                callback(scan)
+            except Exception:
+                log.exception("Furby readiness callback failed")
+        except Exception:
+            log.exception("Furby readiness callback failed")
 
     def _make_client(self) -> _Client:
         return self._client_factory(
@@ -188,11 +250,14 @@ class FurbyBridge:
 
     async def _pump_actions(self, client: _Client) -> None:
         while not self._stop.is_set() and client.connected:
-            try:
-                action = self._outbox.get_nowait()
-            except queue.Empty:
-                await asyncio.sleep(0.2)
-                continue
+            with self._lock:
+                action = self._priority.popleft() if self._priority else None
+            if action is None:
+                try:
+                    action = self._outbox.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.2)
+                    continue
 
             if action.input == 73 and not self.dlc_found:
                 continue

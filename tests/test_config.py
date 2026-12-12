@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from furby.actions import Personality
 from furby.config import (
     FurbyConfig,
@@ -23,6 +22,7 @@ def test_default_config_is_disabled_and_safe() -> None:
     assert config.enabled is False
     assert config.personality == "auto"
     assert config.dlc_filename == "SWAPOFWA.DLC"
+    assert config.dlc_settle_seconds == 10.0
 
 
 def test_config_from_mapping_parses_all_fields() -> None:
@@ -36,6 +36,7 @@ def test_config_from_mapping_parses_all_fields() -> None:
             "scan_timeout_seconds": 4,
             "reconnect_delay_seconds": 2.5,
             "reaction_cooldown_seconds": 0,
+            "dlc_settle_seconds": 15,
             "notify_connection": False,
         }
     )
@@ -44,6 +45,7 @@ def test_config_from_mapping_parses_all_fields() -> None:
     assert config.personality == "dj"
     assert config.scan_timeout_seconds == 4.0
     assert config.reaction_cooldown_seconds == 0.0
+    assert config.dlc_settle_seconds == 15.0
     assert config.notify_connection is False
 
 
@@ -67,6 +69,17 @@ def test_invalid_values_are_rejected() -> None:
         config_from_mapping({"reaction_cooldown_seconds": -1})
     with pytest.raises(FurbyConfigError):
         config_from_mapping({"team": 123})
+
+
+def test_dlc_settle_is_capped_at_twenty_seconds() -> None:
+    assert config_from_mapping({"dlc_settle_seconds": 20}).dlc_settle_seconds == 20.0
+    assert config_from_mapping({"dlc_settle_seconds": 0}).dlc_settle_seconds == 0.0
+    with pytest.raises(FurbyConfigError):
+        config_from_mapping({"dlc_settle_seconds": 20.5})
+    with pytest.raises(FurbyConfigError):
+        config_from_mapping({"dlc_settle_seconds": -1})
+    with pytest.raises(FurbyConfigError):
+        config_from_mapping({"dlc_settle_seconds": "soon"})
 
 
 def test_save_and_load_round_trip(tmp_path: Path) -> None:

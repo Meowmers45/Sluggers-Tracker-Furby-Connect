@@ -28,6 +28,14 @@ from furby.teams import resolve_root_team, team_labels
 
 log = logging.getLogger("furby.reactor")
 
+# How long after sending a personality change a reconnection is still treated
+# as possibly having lost the queued packet.
+RECONNECT_REARM_SECONDS = 60.0
+
+# Added to the disconnected timestamp so a disconnect that shares a clock tick
+# with the personality send still counts as having happened afterwards.
+DISCONNECT_SEQUENCE = 1e-6
+
 
 class FurbyReactor:
     """Decide which Furby reaction belongs to each game event.
@@ -47,14 +55,21 @@ class FurbyReactor:
         self.config = config
         self._clock = clock
         self._lock = threading.RLock()
-        self._bridge = bridge or FurbyBridge(config, on_ready=self._on_bridge_ready)
+        self._bridge = bridge or FurbyBridge(
+            config,
+            on_ready=self._on_bridge_ready,
+            on_disconnected=self.on_bridge_disconnected,
+        )
         self._active_match = False
         self._match_number = 0
         self._root_team: object | None = None
         self._personality = Personality.BASE
         self._personality_applied = False
+        self._personality_sent_at = float("-inf")
+        self._disconnected_at = float("-inf")
         self._last_event_at: dict[GameEvent, float] = {}
         self._last_any_at = 0.0
+        self._personality_min_at = 0.0
         self._reaction_counts: Counter[tuple[GameEvent, bool]] = Counter()
         self._missing_dlc_logged: set[int] = set()
 
@@ -191,6 +206,36 @@ class FurbyReactor:
                 action.code,
             )
 
+    def on_bridge_disconnected(self) -> None:
+        """Remember when the link dropped (called by the BLE thread)."""
+
+        with self._lock:
+            self._disconnected_at = self._clock() + DISCONNECT_SEQUENCE
+
+    def _sync_personality_after_reconnect(self) -> None:
+        """Re-arm the personality change if the link dropped right after it was sent.
+
+        The queue is dropped when a connection ends, so a personality action
+        that was queued but not yet transmitted would be lost silently.
+        """
+
+        if (
+            self._personality_applied
+            and self._bridge.ready
+            and self._disconnected_at > self._personality_sent_at
+            and self._clock() - self._personality_sent_at < RECONNECT_REARM_SECONDS
+        ):
+            log.info(
+                "Furby link reconnected before it could change personality; "
+                "will retry once it has settled."
+            )
+            self._personality_applied = False
+
+    def _personality_pending(self) -> bool:
+        """True while this game still needs its personality change."""
+
+        return self._active_match and not self._personality_applied
+
     def _choose_personality(self) -> Personality:
         """Use the configured personality, or rotate on automatic."""
 
@@ -202,13 +247,29 @@ class FurbyReactor:
             return selected
         return PERSONALITIES[(self._match_number - 1) % len(PERSONALITIES)]
 
-    def _on_bridge_ready(self, scan: DlcScanResult) -> None:
-        """Called by the BLE thread after a connection and DLC scan."""
+    def _on_bridge_ready(self, scan: DlcScanResult, *, settled: bool = False) -> None:
+        """Called by the BLE thread after a connection and DLC scan.
+
+        The BLE thread first reports the scan taken right after connecting,
+        while Furby is usually still working through its DLC files, and then
+        scans again once the settle window has passed (settled=True).
+        Only the settled report allows the personality action to go out.
+        """
 
         if self.config.notify_connection:
             self._bridge.send_action(CONNECTED)
 
         with self._lock:
+            self._sync_personality_after_reconnect()
+            if settled:
+                self._personality_min_at = 0.0
+            elif self._personality_pending():
+                # Only arm the window while one is still pending; the
+                # post-settle rescan must not push it forward again.
+                self._personality_min_at = (
+                    self._clock() + self.config.dlc_settle_seconds
+                )
+
             match_number = self._match_number
             if scan.found:
                 slot = scan.matched_slot
@@ -247,6 +308,11 @@ class FurbyReactor:
                 return
             if not self._bridge.connected:
                 return
+            now = self._clock()
+            if now < self._personality_min_at:
+                # The BLE thread waits out the same window and then calls
+                # this method again, using the latest DLC scan.
+                return
 
             slot = scan.matched_slot
             if slot is not None and not slot.active:
@@ -257,8 +323,11 @@ class FurbyReactor:
                 )
 
             action = PERSONALITY_ACTIONS[self._personality]
-            if self._bridge.send_action(action):
+            # Change personality before reacting, so the reaction is played in
+            # the new personality's voice.
+            if self._bridge.send_action(action, front=True):
                 self._personality_applied = True
+                self._personality_sent_at = self._clock()
                 log.info(
                     "Changing Furby personality to %s with %s.",
                     self._personality.label,
